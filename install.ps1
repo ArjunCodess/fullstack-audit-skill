@@ -1,10 +1,29 @@
-# Install the fullstack-audit skill into your Claude skills directory.
-#
-#   .\install.ps1                    -> ~\.claude\skills\fullstack-audit\
-#                                       (or $env:CLAUDE_CONFIG_DIR\skills\...)
-#   .\install.ps1 -Project <path>    -> <path>\.claude\skills\fullstack-audit\
-#   .\install.ps1 -Force             -> overwrite an existing install
-#                                       without asking
+<#
+.SYNOPSIS
+    Install the fullstack-audit skill into your Claude skills directory.
+
+.DESCRIPTION
+    Copies the skill (without evals, caches, or OS junk files) into
+    ~/.claude/skills/fullstack-audit/, or into $env:CLAUDE_CONFIG_DIR/skills
+    when that variable is set. An existing install is moved aside first and
+    restored if the replacement fails.
+
+.PARAMETER Project
+    Install into <Project>/.claude/skills/fullstack-audit/ instead of the
+    global skills directory.
+
+.PARAMETER Force
+    Overwrite an existing install without asking.
+
+.EXAMPLE
+    .\install.ps1
+
+.EXAMPLE
+    .\install.ps1 -Project C:\path\to\project
+
+.EXAMPLE
+    .\install.ps1 -Force
+#>
 [CmdletBinding()]
 param(
     [string]$Project,
@@ -38,22 +57,71 @@ if ((Test-Path $dest) -and -not $Force) {
     }
 }
 
+function Test-SkillJunkName {
+    param([string]$Name)
+    if ($Name -in @('__pycache__', '.DS_Store', 'Thumbs.db', 'desktop.ini')) {
+        return $true
+    }
+    if ($Name.StartsWith('._')) {
+        return $true
+    }
+    $extension = [System.IO.Path]::GetExtension($Name)
+    return $extension -in @('.pyc', '.pyo')
+}
+
+function Copy-SkillTree {
+    param(
+        [string]$From,
+        [string]$To
+    )
+    New-Item -ItemType Directory -Force -Path $To | Out-Null
+    Get-ChildItem -Force $From | ForEach-Object {
+        if ($_.Name -eq 'evals') {
+            return
+        }
+        if (Test-SkillJunkName $_.Name) {
+            return
+        }
+        $target = Join-Path $To $_.Name
+        if ($_.PSIsContainer) {
+            Copy-SkillTree -From $_.FullName -To $target
+        } else {
+            Copy-Item $_.FullName -Destination $target
+        }
+    }
+}
+
 $parent = Split-Path $dest -Parent
 New-Item -ItemType Directory -Force -Path $parent | Out-Null
 # Copy into a temp sibling first so a failed copy never leaves a
 # half-installed skill behind, then swap it into place.
 $tmp = Join-Path $parent ('.fullstack-audit-install.' + [System.IO.Path]::GetRandomFileName())
+$backup = $null
 try {
     $staged = Join-Path $tmp 'fullstack-audit'
-    New-Item -ItemType Directory -Force -Path $staged | Out-Null
-    # The skill itself only - evals\ are test fixtures, not part of the install.
-    Get-ChildItem $src | Where-Object { $_.Name -ne 'evals' } | ForEach-Object {
-        Copy-Item $_.FullName -Destination $staged -Recurse
+    Copy-SkillTree -From $src -To $staged
+    if (Test-Path $dest) {
+        $backup = Join-Path $parent ('.fullstack-audit-backup.' + [System.IO.Path]::GetRandomFileName())
+        Move-Item $dest $backup
     }
-    if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
-    Move-Item $staged $dest
+    try {
+        Move-Item $staged $dest
+        if ($backup -and (Test-Path $backup)) {
+            Remove-Item $backup -Recurse -Force
+            $backup = $null
+        }
+    } catch {
+        if ($backup -and (Test-Path $backup) -and -not (Test-Path $dest)) {
+            Move-Item $backup $dest
+            $backup = $null
+        }
+        throw
+    }
 } finally {
     if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+    if ($backup -and (Test-Path $backup) -and -not (Test-Path $dest)) {
+        Move-Item $backup $dest
+    }
 }
 
 Write-Host "Installed fullstack-audit to $dest"

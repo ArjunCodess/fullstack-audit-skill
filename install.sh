@@ -14,8 +14,12 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --project)
       [ $# -ge 2 ] || { echo "error: --project needs a path" >&2; exit 2; }
+      [ -n "$2" ] || { echo "error: --project needs a path" >&2; exit 2; }
       project="$2"; shift 2 ;;
-    --project=*) project="${1#--project=}"; shift ;;
+    --project=*)
+      project="${1#--project=}"
+      [ -n "$project" ] || { echo "error: --project needs a path" >&2; exit 2; }
+      shift ;;
     --force|-f) force=1; shift ;;
     -h|--help)
       sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -52,19 +56,57 @@ if [ -e "$dest" ] && [ "$force" -ne 1 ]; then
   fi
 fi
 
+is_junk() {
+  local name="$1"
+  case "$name" in
+    __pycache__|.DS_Store|Thumbs.db|desktop.ini) return 0 ;;
+    *.pyc|*.pyo|._*) return 0 ;;
+  esac
+  return 1
+}
+
+copy_skill_tree() {
+  local from="$1"
+  local to="$2"
+  local entry name
+  mkdir -p "$to"
+  for entry in "$from"/* "$from"/.[!.]* "$from"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    name="$(basename "$entry")"
+    [ "$name" = "evals" ] && continue
+    is_junk "$name" && continue
+    if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+      copy_skill_tree "$entry" "$to/$name"
+    else
+      cp -R "$entry" "$to/$name"
+    fi
+  done
+}
+
 mkdir -p "$(dirname "$dest")"
 # Copy into a temp sibling first so a failed copy never leaves a
 # half-installed skill behind, then swap it into place.
 tmp="$(mktemp -d "$(dirname "$dest")/.fullstack-audit-install.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp/fullstack-audit"
-# The skill itself only — evals/ are test fixtures, not part of the install.
-for entry in "$src"/*; do
-  [ "$(basename "$entry")" = "evals" ] && continue
-  cp -R "$entry" "$tmp/fullstack-audit/"
-done
-rm -rf "$dest"
-mv "$tmp/fullstack-audit" "$dest"
+copy_skill_tree "$src" "$tmp/fullstack-audit"
+
+backup=""
+if [ -e "$dest" ]; then
+  backup="${dest}.bak.$$"
+  mv "$dest" "$backup"
+fi
+
+if mv "$tmp/fullstack-audit" "$dest"; then
+  if [ -n "$backup" ]; then
+    rm -rf "$backup"
+  fi
+else
+  status=$?
+  if [ -n "$backup" ] && [ ! -e "$dest" ]; then
+    mv "$backup" "$dest" || true
+  fi
+  exit "$status"
+fi
 
 echo "Installed fullstack-audit to $dest"
 echo "Start a new Claude Code session to pick it up."
