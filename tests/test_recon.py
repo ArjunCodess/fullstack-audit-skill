@@ -156,9 +156,6 @@ def test_json_output_has_schema_metadata(tmp_path):
 
 # --- git_tracked_env: real env files vs. safe templates ---------------------------------
 
-import pytest  # noqa: E402
-
-
 @pytest.mark.parametrize("name, flagged", [
     (".env", True),
     (".env.local", True),
