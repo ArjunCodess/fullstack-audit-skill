@@ -7,11 +7,14 @@ never appear in full in either the Markdown or the JSON output.
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 RECON = ROOT / "fullstack-audit" / "scripts" / "recon.py"
@@ -400,3 +403,90 @@ def test_llm_unauthenticated_call_positive_and_negative(tmp_path):
         50,
     )
     assert ok_hs["hits"]["llm-unauthenticated-call"] == []
+
+
+def _symlink_or_skip(target: Path, link: Path) -> None:
+    try:
+        os.symlink(target, link)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+
+def test_walk_skips_file_symlink_pointing_outside_root(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = "outside-symlink-secret-value"
+    (outside / "secret.js").write_text(
+        f'const ADMIN_API_KEY = "{secret}";\n', encoding="utf-8"
+    )
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
+    _symlink_or_skip(outside / "secret.js", root / "linked.js")
+
+    walked = [p.name for p in recon.walk(root)]
+    assert "linked.js" not in walked
+    assert "app.js" in walked
+
+    md_out = tmp_path / "recon.md"
+    json_out = tmp_path / "recon.json"
+    sarif_out = tmp_path / "recon.sarif"
+    proc = subprocess.run(
+        [
+            sys.executable, str(RECON), str(root),
+            "--out", str(md_out),
+            "--json", str(json_out),
+            "--sarif", str(sarif_out),
+        ],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    combined = (
+        md_out.read_text(encoding="utf-8")
+        + json_out.read_text(encoding="utf-8")
+        + sarif_out.read_text(encoding="utf-8")
+    )
+    assert secret not in combined
+    assert "linked.js" not in combined
+
+
+def test_broken_symlink_does_not_crash_recon(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
+    _symlink_or_skip(root / "missing.js", root / "broken.js")
+
+    proc = subprocess.run(
+        [sys.executable, str(RECON), str(root)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "broken.js" not in proc.stdout
+
+
+def test_walk_yields_files_in_deterministic_posix_order(tmp_path):
+    root = tmp_path / "repo"
+    (root / "zeta").mkdir(parents=True)
+    (root / "alpha").mkdir()
+    (root / "zeta" / "b.js").write_text("const b = 1;\n", encoding="utf-8")
+    (root / "alpha" / "a.js").write_text("const a = 1;\n", encoding="utf-8")
+    (root / "root.js").write_text("const r = 1;\n", encoding="utf-8")
+
+    first = [p.relative_to(root).as_posix() for p in recon.walk(root)]
+    second = [p.relative_to(root).as_posix() for p in recon.walk(root)]
+    assert first == second
+    assert first == ["alpha/a.js", "root.js", "zeta/b.js"]
+
+
+def test_max_per_rule_rejects_zero_and_negative(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    (root / "app.js").write_text("console.log('ok');\n", encoding="utf-8")
+
+    for value in ("0", "-1"):
+        proc = subprocess.run(
+            [sys.executable, str(RECON), str(root), "--max-per-rule", value],
+            capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 2
+        assert "--max-per-rule must be >= 1" in proc.stderr

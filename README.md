@@ -87,7 +87,7 @@ node fullstack-audit/scripts/browser_check.mjs http://localhost:3000 --routes /,
 - `--json FILE`: also write a machine-readable JSON report
 - `--sarif FILE`: also write SARIF 2.1.0 for GitHub Code Scanning and IDEs; add `--sarif-exclude-tests` to omit leads in test, fixture and mock files
 - `--baseline FILE`: compare against an earlier `--json` report and emit only new leads; add `--fail-on-new` to exit with status 1 when new non-test leads appear (requires `--baseline`)
-- `--max-per-rule N`: limit the hits listed per rule (default 30)
+- `--max-per-rule N`: limit the hits listed per rule (default 30; must be at least 1)
 - `--exclude PATTERN`: skip names, paths or globs (repeatable or comma-separated, see below)
 
 `browser_check.mjs` options:

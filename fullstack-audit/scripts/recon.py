@@ -101,6 +101,18 @@ def is_excluded(rel: str, patterns: list[str]) -> bool:
                for pattern in patterns)
 
 
+def _resolved_inside(path: Path, root_resolved: Path) -> bool:
+    """True when path resolves to root or a descendant of root."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    try:
+        return resolved.is_relative_to(root_resolved)
+    except (OSError, ValueError):
+        return False
+
+
 def walk(
     root: Path,
     exclude_patterns: list[str] | None = None,
@@ -108,31 +120,45 @@ def walk(
     skipped_out: set[str] | None = None,
 ):
     exclude_patterns = exclude_patterns or []
-    for dirpath, dirnames, filenames in os.walk(root):
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         rel_dir = Path(dirpath).relative_to(root)
         kept = []
         for d in dirnames:
             rel_path = (rel_dir / d).as_posix()
+            child = Path(dirpath) / d
             if d in SKIP_DIRS or rel_path in SKIP_DIRS:
                 if skipped_out is not None:
                     skipped_out.add(d if d in SKIP_DIRS else rel_path)
                 continue
             if is_excluded(rel_path, exclude_patterns):
                 continue
+            if child.is_symlink() or not _resolved_inside(child, root_resolved):
+                continue
             kept.append(d)
-        dirnames[:] = kept
-        for f in filenames:
+        dirnames[:] = sorted(kept)
+        for f in sorted(filenames):
             p = Path(dirpath) / f
+            if p.is_symlink() or not _resolved_inside(p, root_resolved):
+                continue
             if not is_excluded((rel_dir / f).as_posix(), exclude_patterns) and want_file(p):
                 try:
                     if p.stat().st_size <= MAX_BYTES:
-                        yield p
+                        found.append(p)
                 except OSError:
                     continue
+    found.sort(key=lambda path: path.relative_to(root).as_posix())
+    yield from found
 
 
 def read_text(p: Path) -> str:
     try:
+        if p.is_symlink():
+            return ""
         return p.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return ""
@@ -1500,6 +1526,9 @@ def main() -> int:
     ap.add_argument("--exclude", action="append", default=[], metavar="PATTERN",
                     help="exclude a name, relative path, or glob (repeatable, comma-separated)")
     args = ap.parse_args()
+
+    if args.max_per_rule < 1:
+        ap.error("--max-per-rule must be >= 1")
 
     if args.fail_on_new and not args.baseline:
         print("--fail-on-new requires --baseline <recon.json>", file=sys.stderr)
