@@ -83,6 +83,18 @@ def is_requirements_file(p: Path) -> bool:
     return p.parent.name.lower() == "requirements" and p.suffix.lower() in {".txt", ".in"}
 
 
+def is_dockerfile(name: str) -> bool:
+    lowered = name.lower()
+    return lowered == "dockerfile" or lowered.startswith("dockerfile.")
+
+
+def is_compose_file(name: str) -> bool:
+    lowered = name.lower()
+    return lowered.endswith((".yml", ".yaml")) and (
+        lowered.startswith("docker-compose") or lowered.startswith("compose")
+    )
+
+
 def want_file(p: Path) -> bool:
     name = p.name
     if name in SKIP_FILES or name.endswith((".min.js", ".min.css", ".map", ".bundle.js", ".chunk.js")):
@@ -93,6 +105,8 @@ def want_file(p: Path) -> bool:
         or ext in CONF
         or is_env_file(name)
         or name.lower() in SPECIAL_NAMES
+        or is_dockerfile(name)
+        or is_compose_file(name)
         or is_requirements_file(p)
     )
 
@@ -1018,6 +1032,69 @@ SQL_LEAD_RULES = [
 ]
 
 
+IAC_RULES = [
+    ("gha-unpinned-action-write", "CI workflow", "Write-enabled workflow uses a third-party action that is not pinned to a 40-character commit SHA."),
+    ("dockerfile-risky", "Container", "Dockerfile runs as root, uses chmod 777, fetches a remote ADD, or pipes curl/wget into a shell."),
+    ("docker-compose-risky", "Container", "Compose file enables privileged mode, mounts the Docker socket, or uses host networking."),
+    ("terraform-public-exposure", "IaC", "Terraform opens 0.0.0.0/0 ingress or sets a public S3 ACL."),
+]
+
+_GHA_WRITE = re.compile(
+    r"permissions\s*:\s*write-all\b|(?:contents|id-token|packages|actions)\s*:\s*write\b",
+    re.I,
+)
+_GHA_USES = re.compile(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)")
+_GHA_SHA = re.compile(r"@[0-9a-fA-F]{40}$")
+_DOCKER_RISKY = re.compile(
+    r"^\s*USER\s+root\b|chmod\s+777\b|^\s*ADD\s+https?://|(?:curl|wget)\b[^|\n]*\|\s*(?:ba)?sh\b",
+    re.I,
+)
+_COMPOSE_RISKY = re.compile(
+    r"privileged\s*:\s*true\b|/var/run/docker\.sock|network_mode\s*:\s*host\b",
+    re.I,
+)
+_TF_PUBLIC = re.compile(
+    r"0\.0\.0\.0/0|acl\s*=\s*\"public-read(?:-write)?\"",
+    re.I,
+)
+
+
+def iac_hits(path: Path, text: str) -> list[tuple[str, int, str]]:
+    """Return (rule id, line number, line) for container, IaC, and unpinned-action leads."""
+    name = path.name
+    rel = path.as_posix().replace("\\", "/")
+    found: list[tuple[str, int, str]] = []
+    lines = text.splitlines()
+
+    if rel.endswith((".yml", ".yaml")) and "/.github/workflows/" in f"/{rel}" and _GHA_WRITE.search(text):
+        for lineno, line in enumerate(lines, 1):
+            match = _GHA_USES.search(line)
+            if not match:
+                continue
+            ref = match.group(1).strip("\"'")
+            if ref.startswith("./") or ref.startswith("docker://") or _GHA_SHA.search(ref):
+                continue
+            if "/" in ref:
+                found.append(("gha-unpinned-action-write", lineno, line))
+
+    if is_dockerfile(name):
+        for lineno, line in enumerate(lines, 1):
+            if _DOCKER_RISKY.search(line):
+                found.append(("dockerfile-risky", lineno, line))
+
+    if is_compose_file(name):
+        for lineno, line in enumerate(lines, 1):
+            if _COMPOSE_RISKY.search(line):
+                found.append(("docker-compose-risky", lineno, line))
+
+    if path.suffix.lower() == ".tf":
+        for lineno, line in enumerate(lines, 1):
+            if _TF_PUBLIC.search(line):
+                found.append(("terraform-public-exposure", lineno, line))
+
+    return found
+
+
 def scan_hotspots(root: Path, files: list[Path], texts: dict[Path, str], max_per_rule: int) -> dict:
     hits: dict[str, list[dict]] = defaultdict(list)
     counts: Counter = Counter()
@@ -1030,6 +1107,8 @@ def scan_hotspots(root: Path, files: list[Path], texts: dict[Path, str], max_per
         meta[rid] = ("Hard-coded secret", note)
     for rid, note in SQL_LEAD_RULES:
         meta[rid] = ("BaaS rules", note)
+    for rid, cat, note in IAC_RULES:
+        meta[rid] = (cat, note)
 
     # Secret values found in the current file, so non-secret hotspot rules
     # (e.g. jwt-hardcoded-secret) never echo a raw secret in their line.
@@ -1150,6 +1229,13 @@ def scan_hotspots(root: Path, files: list[Path], texts: dict[Path, str], max_per
         if p not in split:
             split[p] = texts[p].split("\n")
         record(rid, p.relative_to(root).as_posix(), lineno, split[p][lineno - 1])
+    for p in files:
+        text = texts.get(p, "")
+        if not text:
+            continue
+        rel = p.relative_to(root).as_posix()
+        for rid, lineno, line in iac_hits(Path(rel), text):
+            record(rid, rel, lineno, line)
     return {"hits": hits, "counts": counts, "meta": meta}
 
 
