@@ -26,6 +26,7 @@ jobs:
   build:
     steps:
       - uses: third-party/setup@v4
+      - uses: "other-org/tools/setup@main"
       - uses: actions/checkout@v4
 """
     assert hit_lines(tmp_path, ".github/workflows/ci.yml", text, "gha-unpinned-action-write") == [6, 7]
@@ -108,3 +109,52 @@ resource "aws_s3_bucket" "logs" {
 """
     assert hit_lines(tmp_path, "main.tf", risky, "terraform-public-exposure") == [3, 7]
     assert hit_lines(tmp_path, "safe.tf", safe, "terraform-public-exposure") == []
+
+
+def test_commented_out_write_permission_is_ignored(tmp_path):
+    text = "permissions:\n  contents: read # was contents: write\nsteps:\n  - uses: org/tool@v1\n"
+    assert hit_lines(tmp_path, ".github/workflows/ci.yml", text, "gha-unpinned-action-write") == []
+
+
+def test_container_comments_are_ignored_and_variants_are_flagged(tmp_path):
+    docker = "# RUN chmod 777 /app\nRUN chmod -R 777 /app\nADD --chown=app https://example.test/a /a\nRUN curl -sL https://example.test/i | sudo bash\n"
+    compose = "services:\n  app:\n    # privileged: true\n    network_mode: \"host\"\n"
+    assert hit_lines(tmp_path, "Dockerfile", docker, "dockerfile-risky") == [2, 3, 4]
+    assert hit_lines(tmp_path, "compose.yml", compose, "docker-compose-risky") == [4]
+
+
+def test_terraform_only_flags_open_ingress(tmp_path):
+    text = """\
+resource "aws_security_group" "web" {
+  description = "brace } in a string"
+  egress {
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
+    cidr_blocks = [
+      "0.0.0.0/0",
+    ]
+  }
+}
+resource "aws_route" "default" {
+  destination_cidr_block = "0.0.0.0/0"
+}
+resource "aws_security_group_rule" "ssh" {
+  cidr_blocks = ["0.0.0.0/0"]
+  type        = "ingress"
+}
+resource "aws_security_group_rule" "out" {
+  type        = "egress"
+  cidr_blocks = ["0.0.0.0/0"]
+}
+# acl = "public-read"
+"""
+    assert hit_lines(tmp_path, "net.tf", text, "terraform-public-exposure") == [8, 16]
+
+
+def test_secrets_on_flagged_lines_are_redacted(tmp_path):
+    key = "AKIA" + "1234567890ABCDEF"
+    risky, other = tmp_path / "Dockerfile", tmp_path / "main.py"
+    texts = {risky: f"RUN chmod 777 /app && echo {key}\n", other: "print(1)\n"}
+    hits = recon.scan_hotspots(tmp_path, [risky, other], texts, 50)["hits"]
+    assert key not in hits["dockerfile-risky"][0]["line"]

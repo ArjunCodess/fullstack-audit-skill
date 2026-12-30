@@ -1074,59 +1074,145 @@ IAC_RULES = [
 ]
 
 _GHA_WRITE = re.compile(
-    r"permissions\s*:\s*write-all\b|(?:contents|id-token|packages|actions)\s*:\s*write\b",
+    r"(?<![\w-])(?:permissions[\"']?\s*:\s*[\"']?write-all|(?:contents|id-token|packages|actions)[\"']?\s*:\s*[\"']?write)\b",
     re.I,
 )
-_GHA_USES = re.compile(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)")
-_GHA_SHA = re.compile(r"@[0-9a-fA-F]{40}$")
+_GHA_USES = re.compile(r"^\s*(?:-\s+)?uses:\s*[\"']?([^\s\"'#]+)")
+_GHA_ACTION = re.compile(r"([\w.-]+)/[\w.-]+(?:/[^@]*)?@(.+)")
+_GHA_SHA = re.compile(r"[0-9a-fA-F]{40}")
+_GHA_FIRST_PARTY = {"actions", "github"}
 _DOCKER_RISKY = re.compile(
-    r"^\s*USER\s+root\b|chmod\s+777\b|^\s*ADD\s+https?://|(?:curl|wget)\b[^|\n]*\|\s*(?:ba)?sh\b",
+    r"^\s*USER\s+root(?![\w-])|\bchmod\s+(?:-\S+\s+)*0?777\b|^\s*ADD\s+(?:--\S+\s+)*[\"']?https?://"
+    r"|\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba)?sh\b",
     re.I,
 )
 _COMPOSE_RISKY = re.compile(
-    r"privileged\s*:\s*true\b|/var/run/docker\.sock|network_mode\s*:\s*host\b",
+    r"\bprivileged\s*:\s*[\"']?true\b|/var/run/docker\.sock|\bnetwork_mode\s*:\s*[\"']?host\b",
     re.I,
 )
-_TF_PUBLIC = re.compile(
-    r"0\.0\.0\.0/0|acl\s*=\s*\"public-read(?:-write)?\"",
-    re.I,
-)
+_YAML_COMMENT = re.compile(r"(?:^|\s)#.*")
+_TF_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|(?:#|//).*|/\*')
+_TF_BLOCK = re.compile(r'\s*([\w-]+)((?:\s+"[^"]*"|\s+[\w-]+)*)\s*')
+_TF_PUBLIC_ACL = re.compile(r'\bacl\s*=\s*"public-read(?:-write)?"')
+_TF_ANY_CIDR = re.compile(r'"0\.0\.0\.0/0"')
+
+
+def _strip_tf_comments(lines: list[str]) -> list[str]:
+    out = []
+    in_block = False
+    for line in lines:
+        kept, pos = "", 0
+        while pos < len(line):
+            if in_block:
+                end = line.find("*/", pos)
+                if end < 0:
+                    break
+                in_block, pos = False, end + 2
+                kept += " "
+                continue
+            m = _TF_TOKEN.search(line, pos)
+            if not m:
+                kept += line[pos:]
+                break
+            kept += line[pos:m.start()]
+            if m.group(0) == "/*":
+                in_block, pos = True, m.end()
+            elif m.group(0).startswith('"'):
+                kept += m.group(0)
+                pos = m.end()
+            else:
+                break
+        out.append(kept)
+    return out
+
+
+def _tf_is_ingress(kind: str, labels: list[str], body: str) -> bool:
+    if kind == "ingress" or (kind == "dynamic" and labels[:1] == ["ingress"]):
+        return True
+    if kind != "resource" or not labels:
+        return False
+    resource = labels[0]
+    if resource == "aws_vpc_security_group_ingress_rule":
+        return True
+    if resource == "aws_security_group_rule":
+        return bool(re.search(r'\btype\s*=\s*"ingress"', body))
+    if resource == "aws_network_acl_rule":
+        return not re.search(r'\begress\s*=\s*true\b|\brule_action\s*=\s*"deny"', body)
+    if resource == "google_compute_firewall":
+        return not re.search(r'\bdirection\s*=\s*"EGRESS"', body) and not re.search(r"\bdeny\s*\{", body)
+    return False
+
+
+def _tf_exposure_lines(lines: list[str]) -> list[int]:
+    """Lines with a public S3 ACL, or 0.0.0.0/0 inside an ingress rule."""
+    hits: set[int] = set()
+    stack: list[dict] = []
+    for lineno, line in enumerate(_strip_tf_comments(lines), 1):
+        if _TF_PUBLIC_ACL.search(line):
+            hits.add(lineno)
+        # Blank out string contents so braces inside strings keep their offsets but are ignored.
+        shape = re.sub(r'"(?:\\.|[^"\\])*"', lambda m: '"' + "_" * (len(m.group(0)) - 2) + '"', line)
+        start = 0
+        for m in [*re.finditer(r"[{}]", shape), None]:
+            end = m.start() if m else len(line)
+            segment = line[start:end]
+            if stack:
+                stack[-1]["body"].append(segment)
+                if _TF_ANY_CIDR.search(segment):
+                    stack[-1]["cidrs"].append(lineno)
+            if m is None:
+                break
+            if m.group(0) == "{":
+                header = _TF_BLOCK.fullmatch(segment)
+                kind = header.group(1) if header else ""
+                labels = [x.strip('"') for x in header.group(2).split()] if header else []
+                if stack:
+                    stack[-1]["body"].append("{")
+                stack.append({"kind": kind, "labels": labels, "body": [], "cidrs": []})
+            elif stack:
+                block = stack.pop()
+                body = "\n".join(block["body"])
+                if _tf_is_ingress(block["kind"], block["labels"], body):
+                    hits.update(block["cidrs"])
+                elif stack and block["kind"] in ("", "content"):
+                    # Object literals and dynamic content belong to the enclosing block.
+                    stack[-1]["body"].append(body)
+                    stack[-1]["cidrs"].extend(block["cidrs"])
+                if stack:
+                    stack[-1]["body"].append("}")
+            start = end + 1
+    return sorted(hits)
 
 
 def iac_hits(path: Path, text: str) -> list[tuple[str, int, str]]:
     """Return (rule id, line number, line) for container, IaC, and unpinned-action leads."""
     name = path.name
-    rel = path.as_posix().replace("\\", "/")
-    found: list[tuple[str, int, str]] = []
-    lines = text.splitlines()
+    ext = path.suffix.lower()
+    rel = "/" + path.as_posix()
+    lines = [line if len(line) <= 3000 else "" for line in text.splitlines()]
+    found: list[tuple[str, int]] = []
 
-    if rel.endswith((".yml", ".yaml")) and "/.github/workflows/" in f"/{rel}" and _GHA_WRITE.search(text):
-        for lineno, line in enumerate(lines, 1):
-            match = _GHA_USES.search(line)
-            if not match:
-                continue
-            ref = match.group(1).strip("\"'")
-            if ref.startswith("./") or ref.startswith("docker://") or _GHA_SHA.search(ref):
-                continue
-            if "/" in ref:
-                found.append(("gha-unpinned-action-write", lineno, line))
+    if ext in (".yml", ".yaml") and "/.github/workflows/" in rel:
+        code = [_YAML_COMMENT.sub("", line) for line in lines]
+        if any(_GHA_WRITE.search(line) for line in code):
+            for lineno, line in enumerate(code, 1):
+                uses = _GHA_USES.search(line)
+                action = _GHA_ACTION.fullmatch(uses.group(1)) if uses else None
+                if action and action.group(1).lower() not in _GHA_FIRST_PARTY and not _GHA_SHA.fullmatch(action.group(2)):
+                    found.append(("gha-unpinned-action-write", lineno))
 
     if is_dockerfile(name):
-        for lineno, line in enumerate(lines, 1):
-            if _DOCKER_RISKY.search(line):
-                found.append(("dockerfile-risky", lineno, line))
+        found += [("dockerfile-risky", n) for n, line in enumerate(lines, 1)
+                  if not line.lstrip().startswith("#") and _DOCKER_RISKY.search(line)]
 
     if is_compose_file(name):
-        for lineno, line in enumerate(lines, 1):
-            if _COMPOSE_RISKY.search(line):
-                found.append(("docker-compose-risky", lineno, line))
+        found += [("docker-compose-risky", n) for n, line in enumerate(lines, 1)
+                  if _COMPOSE_RISKY.search(_YAML_COMMENT.sub("", line))]
 
-    if path.suffix.lower() == ".tf":
-        for lineno, line in enumerate(lines, 1):
-            if _TF_PUBLIC.search(line):
-                found.append(("terraform-public-exposure", lineno, line))
+    if ext == ".tf":
+        found += [("terraform-public-exposure", n) for n in _tf_exposure_lines(lines)]
 
-    return found
+    return [(rid, n, lines[n - 1]) for rid, n in found]
 
 
 def scan_hotspots(root: Path, files: list[Path], texts: dict[Path, str], max_per_rule: int) -> dict:
@@ -1211,6 +1297,9 @@ def scan_hotspots(root: Path, files: list[Path], texts: dict[Path, str], max_per
                 first = len(text[:at.start() + 1].splitlines())
                 record(rid, rel, first, lines[first - 1] if lines else "")
 
+        for rid, lineno, line in iac_hits(Path(rel), text):
+            record(rid, rel, lineno, line)
+
         specific_values: set[tuple[int, str]] = set()
         for rid, rx, note in SECRET_RULES:
             for lineno, line in enumerate(lines, 1):
@@ -1263,13 +1352,6 @@ def scan_hotspots(root: Path, files: list[Path], texts: dict[Path, str], max_per
         if p not in split:
             split[p] = texts[p].split("\n")
         record(rid, p.relative_to(root).as_posix(), lineno, split[p][lineno - 1])
-    for p in files:
-        text = texts.get(p, "")
-        if not text:
-            continue
-        rel = p.relative_to(root).as_posix()
-        for rid, lineno, line in iac_hits(Path(rel), text):
-            record(rid, rel, lineno, line)
     return {"hits": hits, "counts": counts, "meta": meta}
 
 
@@ -1534,7 +1616,7 @@ CATEGORY_ORDER = [
     "SQL injection", "NoSQL injection", "Command injection", "CI workflow", "Code injection", "Template injection", "XSS",
     "SSRF", "Path traversal", "Path traversal / LFI", "File upload", "Open redirect", "Auth / JWT", "Auth / sessions", "Auth (WordPress)",
     "CSRF", "CORS", "Webhooks", "Business logic", "Insecure deserialization", "XXE", "Prototype pollution",
-    "Weak crypto", "Misconfiguration", "Info disclosure", "Client storage", "postMessage",
+    "Weak crypto", "Misconfiguration", "Container", "IaC", "Info disclosure", "Client storage", "postMessage",
     "Frontend: error states", "Frontend: leaks", "Frontend: React", "Frontend: a11y", "Frontend: responsive",
 ]
 
