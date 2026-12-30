@@ -634,3 +634,80 @@ def test_nextjs_ai_races_eval_fixture_recon(tmp_path):
     ]
     assert "public-env-secret" not in hits
 
+
+def test_multiline_sqli_detection_and_no_duplicates(tmp_path):
+    js_path = tmp_path / "query.ts"
+    js_text = (
+        "const bad1 = `\n"
+        "  SELECT id, email\n"
+        "  FROM users\n"
+        "  WHERE id = ${userId}\n"
+        "`;\n"
+        "const bad2 = 'SELECT * FROM items '\n"
+        "  + 'WHERE owner_id = '\n"
+        "  + ownerId;\n"
+        "const single = `SELECT * FROM users WHERE id = ${id}`;\n"
+        "const safe = db.query('SELECT * FROM users WHERE id = $1', [userId]);\n"
+    )
+    py_path = tmp_path / "query.py"
+    py_text = (
+        'sql = f"""\n'
+        "SELECT id\n"
+        "FROM accounts\n"
+        "WHERE name = '{name}'\n"
+        '"""\n'
+        'safe = cursor.execute("SELECT id FROM accounts WHERE name = %s", (name,))\n'
+    )
+    js_path.write_text(js_text, encoding="utf-8")
+    py_path.write_text(py_text, encoding="utf-8")
+    texts = {js_path: js_text, py_path: py_text}
+    hs = recon.scan_hotspots(tmp_path, [js_path, py_path], texts, 50)
+
+    tpl_locs = [h["loc"] for h in hs["hits"]["sqli-template-literal"]]
+    assert tpl_locs == ["query.ts:9", "query.ts:4"] or set(tpl_locs) == {"query.ts:4", "query.ts:9"}
+    assert hs["counts"]["sqli-template-literal"] == 2
+    assert [h["loc"] for h in hs["hits"]["sqli-concat"]] == ["query.ts:8"]
+    assert [h["loc"] for h in hs["hits"]["sqli-python-format"]] == ["query.py:4"]
+
+
+def test_nuxt_nitro_method_suffix_preserved(tmp_path):
+    import json
+
+    root = tmp_path / "app"
+    api_dir = root / "server" / "api"
+    api_dir.mkdir(parents=True)
+    (api_dir / "orders.delete.ts").write_text("export default defineEventHandler(() => ({}));\n", encoding="utf-8")
+    (api_dir / "health.ts").write_text("export default defineEventHandler(() => ({ ok: true }));\n", encoding="utf-8")
+
+    out_json = tmp_path / "recon.json"
+    proc = subprocess.run(
+        [sys.executable, str(RECON), str(root), "--json", str(out_json)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    by_route = {r["route"]: r["methods"] for r in data["routes"]["backend"]}
+    assert by_route["/api/orders"] == ["DELETE"]
+    assert by_route["/api/health"] == ["*"]
+
+
+def test_render_md_escapes_pipes_and_reports_truncation(tmp_path):
+    from collections import Counter
+
+    root = tmp_path / "app"
+    root.mkdir()
+    stack = {"technologies": {}, "versions": {}}
+    inventory = {"total": 1, "skipped_seen": set(), "by_dir": Counter({"app": 1})}
+    routes = {
+        "backend": [{"kind": "django path", "methods": ["*"], "route": "^(a|b)/$", "file": "urls.py"}],
+        "server_actions": [{"file": f"actions/a{i}.ts", "exports": ["run"]} for i in range(53)],
+        "pages": [{"route": f"/p{i}", "file": f"pages/p{i}.tsx"} for i in range(64)],
+    }
+    hs = {"hits": {}, "counts": Counter(), "meta": {}}
+    md = recon.render_md(root, stack, inventory, routes, hs, [], [])
+
+    table_rows = [line for line in md.splitlines() if line.startswith("| django path ")]
+    assert len(table_rows) == 1
+    assert r"`^(a\|b)/$`" in table_rows[0]
+    assert "... 3 more" in md
+    assert "... 4 more" in md
