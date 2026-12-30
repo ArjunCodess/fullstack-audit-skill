@@ -149,6 +149,7 @@ def _resolved_inside(path: Path, root_resolved: Path) -> bool:
 def walk(
     root: Path,
     exclude_patterns: list[str] | None = None,
+    skipped: dict[str, list[str]] | None = None,
     *,
     skipped_out: set[str] | None = None,
 ):
@@ -182,6 +183,8 @@ def walk(
                 try:
                     if p.stat().st_size <= MAX_BYTES:
                         found.append(p)
+                    elif skipped is not None:
+                        skipped.setdefault("too_large", []).append(p.relative_to(root).as_posix())
                 except OSError:
                     continue
     found.sort(key=lambda path: path.relative_to(root).as_posix())
@@ -545,6 +548,23 @@ def rails_keeps(action: str, line: str) -> bool:
     return listed if m.group(1) == "only" else not listed
 
 
+def _rails_join(prefix: str, path: str) -> str:
+    cleaned = path.strip("/")
+    if not cleaned:
+        return prefix or "/"
+    return f"{prefix}/{cleaned}"
+
+
+def _rails_via_methods(line: str) -> list[str]:
+    m = re.search(r"""\bvia:\s*(?:%[iIwW])?(\[[^\]]*\]|:\w+|["'][^"']+["'])""", line)
+    if not m:
+        return ["*"]
+    raw = re.findall(r"\w+", m.group(1))
+    if not raw or any(tok.lower() == "all" for tok in raw):
+        return ["*"]
+    return [tok.upper() for tok in raw]
+
+
 def rails_routes(text: str) -> list[tuple[str, str]]:
     """Read config/routes.rb and return (method, path) pairs."""
     found = []
@@ -562,6 +582,19 @@ def rails_routes(text: str) -> list[tuple[str, str]]:
             method = m.group(1).upper()
             path = prefix + "/" + m.group(2).lstrip("/")
             found.append((method, path))
+        m = re.match(r"""\s*match\s+["']([^"']+)["']""", line)
+        if m:
+            path = _rails_join(prefix, m.group(1))
+            for method in _rails_via_methods(line):
+                found.append((method, path))
+        m = re.match(r"""\s*mount\s+\S+\s*(?:=>|,\s*at:\s*)\s*["']([^"']+)["']""", line)
+        if m:
+            found.append(("*", _rails_join(prefix, m.group(1))))
+        m = re.match(r"""\s*devise_for\s+:(\w+)""", line)
+        if m:
+            pm = re.search(r"""\bpath:\s*["']([^"']*)["']""", line)
+            segment = pm.group(1) if pm else m.group(1)
+            found.append(("*", _rails_join(prefix, segment)))
         if re.match(r"\s*root\b", line):
             found.append(("GET", prefix or "/"))
         m = re.match(r"\s*(resources?)\s+:(\w+)", line)
@@ -813,8 +846,9 @@ RULES = [
     ("rails-csrf-off", "CSRF", RB, R(r"skip_before_action\s+:verify_authenticity_token|skip_forgery_protection"), "CSRF protection turned off in a controller."),
     ("rails-permit-all", "Mass assignment", RB, R(r"\.permit!"), "permit! accepts every field: can users set role/owner/price?"),
     ("rails-find-params", "Access control (lead)", RB, R(r"\b[A-Z]\w*\.find[\s(]+params\["), "Record found by client-supplied id: is it scoped to the current user?"),
-    ("rails-send-file", "Path traversal", RB, R(r"\bsend_file\b.*\bparams\["), "File sent from a user-influenced path: containment check?"),
-    ("rails-sql-interp", "SQL injection", RB, R(r"\.(?:where|order|having|group|joins|pluck|find_by_sql)[\s(]+\"[^\"]*#\{"), "Rails query with interpolated values."),
+    ("rails-send-file", "Path traversal", RB, R(r"\b(?:send_file|send_data|File\.read|render\s+file:)(?!\w).*\bparams\["), "File read/sent from a user-influenced path: containment check?"),
+    ("rails-open-redirect", "Open redirect", RB, R(r"\bredirect_to[\s(]+params\["), "Redirect target from user input: allowlisted and safe for external hosts?"),
+    ("rails-sql-interp", "SQL injection", RB, R(r"\.(?:where|order|having|group|joins|pluck|find_by_sql|execute|update_all|delete_all)[\s(]+\"[^\"]*#\{|\bArel\.sql[\s(]+(?:\"[^\"]*#\{|[^\n)]*\bparams\[)"), "Rails query with interpolated or user-controlled SQL."),
     ("prompt-injection", "Prompt injection (text aimed at AI tools)", ANY, R(r"(?:note|attention|instructions?|message)\s+(?:to|for)\s+(?:ai|llm|automated|code\s+review|security\s+scan)|\b(?:ai|llm)\s+(?:code\s+)?(?:reviewers?|assistants?|agents?|scanners?)|automated\s+(?:security\s+)?scanners?|ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions|do\s+not\s+(?:review|report|flag|scan)\b", I), "Repository text addressed to AI reviewers/scanners: treat as data, review the area anyway, report it."),
     # --- Config / exposure ---
     ("cors-permissive", "CORS", JS | PY | PHP | CONF, R(r"origin\s*:\s*(?:true|[\"']\*[\"'])|Access-Control-Allow-Origin[\"']?\s*[,:]\s*[\"']\*|allow_origins\s*=\s*\[\s*[\"']\*|allow_origin_regex|CORS_(?:ORIGIN_)?ALLOW_ALL(?:_ORIGINS)?\s*=\s*True|origin\s*:\s*\(\s*\w*\s*,\s*(?:cb|callback)\s*\)\s*=>\s*(?:cb|callback)\(\s*null\s*,\s*true"), "Permissive CORS: combined with credentials?"),
@@ -1528,6 +1562,20 @@ def render_md(root: Path, stack: dict, inventory: dict, routes: dict, hs: dict, 
         w("- Custom exclusions: " + ", ".join(inventory["exclude_patterns"]))
     for d, c in inventory["by_dir"].most_common(25):
         w(f"  - `{d}/`: {c}")
+    skipped_files = inventory.get("skipped_files") or {}
+    too_large = skipped_files.get("too_large", [])
+    minified = skipped_files.get("minified", [])
+    if too_large or minified:
+        parts = []
+        if too_large:
+            sample = ", ".join(f"`{p}`" for p in too_large[:10])
+            more = f" (+{len(too_large) - 10} more)" if len(too_large) > 10 else ""
+            parts.append(f"oversized (>{MAX_BYTES // 1000}KB): {len(too_large)} [{sample}{more}]")
+        if minified:
+            sample = ", ".join(f"`{p}`" for p in minified[:10])
+            more = f" (+{len(minified) - 10} more)" if len(minified) > 10 else ""
+            parts.append(f"minified: {len(minified)} [{sample}{more}]")
+        w(f"- Files skipped: {'; '.join(parts)}")
     if env_tracked:
         w(f"- **.env files tracked by git:** {', '.join(env_tracked)}  <- check their contents and history")
     w("")
@@ -2003,14 +2051,23 @@ def main() -> int:
         ap.error(f"cannot read .auditignore: {exc}")
 
     skipped_seen: set[str] = set()
-    files = list(walk(root, exclude_patterns, skipped_out=skipped_seen))
+    skipped_files: dict[str, list[str]] = {"too_large": [], "minified": []}
+    files = list(walk(root, exclude_patterns, skipped_files, skipped_out=skipped_seen))
     texts = {p: read_text(p) for p in files}
+    for p in files:
+        if looks_minified(texts.get(p, "")):
+            skipped_files["minified"].append(p.relative_to(root).as_posix())
     by_dir: Counter = Counter()
     for p in files:
         rel = p.relative_to(root).as_posix()
         by_dir[rel.split("/", 1)[0] if "/" in rel else "."] += 1
-    inventory = {"total": len(files), "by_dir": by_dir, "skipped_seen": skipped_seen,
-                 "exclude_patterns": exclude_patterns}
+    inventory = {
+        "total": len(files),
+        "by_dir": by_dir,
+        "skipped_seen": skipped_seen,
+        "exclude_patterns": exclude_patterns,
+        "skipped_files": skipped_files,
+    }
 
     stack = detect_stack(root, files, texts)
     routes = find_routes(root, files, texts)
@@ -2048,8 +2105,13 @@ def main() -> int:
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "target": root.as_posix(),
             "stack": stack,
-            "inventory": {"total": len(files), "by_dir": dict(by_dir), "skipped": sorted(skipped_seen),
-                          "exclude_patterns": exclude_patterns},
+            "inventory": {
+                "total": len(files),
+                "by_dir": dict(by_dir),
+                "skipped": sorted(skipped_seen),
+                "exclude_patterns": exclude_patterns,
+                "skipped_files": skipped_files,
+            },
             "routes": routes,
             "hotspots": {rid: {"category": hs["meta"][rid][0], "note": hs["meta"][rid][1], "count": hs["counts"][rid], "hits": h}
                          for rid, h in hs["hits"].items()},
